@@ -61,9 +61,7 @@ pub(crate) fn restore_window(app: &tauri::AppHandle) {
         // so no desktop-specific skip.
         if std::env::var("WAYLAND_DISPLAY").is_ok() {
             let state = app.state::<crate::AppState>();
-            let wants = state
-                .decorations
-                .load(std::sync::atomic::Ordering::Relaxed);
+            let wants = state.decorations.load(std::sync::atomic::Ordering::Relaxed);
             if wants {
                 let _ = window.set_decorations(false);
                 let _ = window.set_decorations(true);
@@ -150,7 +148,7 @@ impl ksni::Tray for SoneTray {
 /// tray handle in Tauri state once the D-Bus connection is established.
 /// If it fails, logs a warning and disables minimize-to-tray.
 pub fn setup(app: &tauri::App) {
-    let icon_bytes = include_bytes!("../icons/icon.png");
+    let icon_bytes = include_bytes!("../../../icons/icon.png");
     let icon = match image::load_from_memory(icon_bytes) {
         Ok(img) => {
             let rgba = img.to_rgba8();
@@ -178,8 +176,7 @@ pub fn setup(app: &tauri::App) {
         // In Flatpak/Snap sandbox, ksni can't own a well-known D-Bus name
         // (would need --own-name with a dynamic PID-based name).
         // disable_dbus_name makes it register via the unique connection name instead.
-        let is_sandboxed =
-            std::env::var("FLATPAK_ID").is_ok() || std::env::var("SNAP").is_ok();
+        let is_sandboxed = std::env::var("FLATPAK_ID").is_ok() || std::env::var("SNAP").is_ok();
         match tray.disable_dbus_name(is_sandboxed).spawn().await {
             Ok(handle) => {
                 app_handle.manage(TrayHandle(handle));

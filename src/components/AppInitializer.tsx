@@ -42,6 +42,7 @@ import {
   historyAtom,
   volumeAtom,
   preMuteVolumeAtom,
+  audioCapabilitiesAtom,
   exclusiveModeAtom,
   bitPerfectAtom,
   gaplessAtom,
@@ -57,6 +58,7 @@ import {
   streamInfoAtom,
   signalPathAtom,
   useTrackGainAtom,
+  type AudioCapabilities,
   type SignalPath,
 } from "../atoms/playback";
 import {
@@ -221,6 +223,27 @@ export function AppInitializer() {
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ================================================================
+  //  AUDIO CAPABILITIES — backend-authoritative platform feature flags
+  // ================================================================
+  useEffect(() => {
+    invoke<AudioCapabilities>("get_audio_capabilities")
+      .then((capabilities) => {
+        store.set(audioCapabilitiesAtom, capabilities);
+        if (!capabilities.exclusiveMode) {
+          store.set(exclusiveModeAtom, false);
+          store.set(exclusiveDeviceAtom, null);
+        }
+        if (!capabilities.bitPerfect) {
+          store.set(bitPerfectAtom, false);
+        }
+        if (!capabilities.gapless) {
+          store.set(gaplessAtom, false);
+        }
+      })
+      .catch(() => {});
+  }, [store]);
 
   // ================================================================
   //  UPDATE CHECK — toast when a newer GitHub release exists
@@ -1248,31 +1271,57 @@ export function AppInitializer() {
       setDrawerOpen(false);
     },
     toggleExclusive: () => {
+      const capabilities = store.get(audioCapabilitiesAtom);
+      if (capabilities && !capabilities.exclusiveMode) {
+        showToast(
+          "Exclusive output is not supported on this platform",
+          "error",
+        );
+        return;
+      }
       const isExclusive = store.get(exclusiveModeAtom);
       if (isExclusive) {
         store.set(exclusiveModeAtom, false);
         if (store.get(bitPerfectAtom)) {
           setBitPerfect(false);
         }
-        invoke("set_exclusive_mode", { enabled: false }).catch(() => {});
+        invoke("set_exclusive_mode", { enabled: false }).catch(() => {
+          store.set(exclusiveModeAtom, true);
+        });
         showToast("Exclusive output off — takes effect next track");
       } else {
         store.set(exclusiveModeAtom, true);
-        invoke("set_exclusive_mode", { enabled: true }).catch(() => {});
-        invoke<Array<{ id: string; name: string }>>("list_audio_devices")
-          .then((devices) => {
-            if (!store.get(exclusiveDeviceAtom) && devices.length > 0) {
-              store.set(exclusiveDeviceAtom, devices[0].id);
-              invoke("set_exclusive_device", { device: devices[0].id }).catch(
-                () => {},
-              );
+        invoke("set_exclusive_mode", { enabled: true })
+          .then(() => {
+            if (capabilities?.deviceSelection ?? true) {
+              invoke<Array<{ id: string; name: string }>>("list_audio_devices")
+                .then((devices) => {
+                  if (!store.get(exclusiveDeviceAtom) && devices.length > 0) {
+                    store.set(exclusiveDeviceAtom, devices[0].id);
+                    invoke("set_exclusive_device", {
+                      device: devices[0].id,
+                    }).catch(() => {});
+                  }
+                })
+                .catch(() => {});
             }
+            showToast("Exclusive output on — takes effect next track");
           })
-          .catch(() => {});
-        showToast("Exclusive output on — takes effect next track");
+          .catch(() => {
+            store.set(exclusiveModeAtom, false);
+            showToast("Exclusive output is not available", "error");
+          });
       }
     },
     toggleBitPerfect: () => {
+      const capabilities = store.get(audioCapabilitiesAtom);
+      if (capabilities && !capabilities.bitPerfect) {
+        showToast(
+          "Bit-perfect output is not supported on this platform",
+          "error",
+        );
+        return;
+      }
       const isBP = store.get(bitPerfectAtom);
       if (isBP) {
         setBitPerfect(false);
@@ -1281,17 +1330,30 @@ export function AppInitializer() {
         const isExclusive = store.get(exclusiveModeAtom);
         if (!isExclusive) {
           store.set(exclusiveModeAtom, true);
-          invoke("set_exclusive_mode", { enabled: true }).catch(() => {});
-          invoke<Array<{ id: string; name: string }>>("list_audio_devices")
-            .then((devices) => {
-              if (!store.get(exclusiveDeviceAtom) && devices.length > 0) {
-                store.set(exclusiveDeviceAtom, devices[0].id);
-                invoke("set_exclusive_device", {
-                  device: devices[0].id,
-                }).catch(() => {});
+          invoke("set_exclusive_mode", { enabled: true })
+            .then(() => {
+              if (capabilities?.deviceSelection ?? true) {
+                invoke<Array<{ id: string; name: string }>>(
+                  "list_audio_devices",
+                )
+                  .then((devices) => {
+                    if (!store.get(exclusiveDeviceAtom) && devices.length > 0) {
+                      store.set(exclusiveDeviceAtom, devices[0].id);
+                      invoke("set_exclusive_device", {
+                        device: devices[0].id,
+                      }).catch(() => {});
+                    }
+                  })
+                  .catch(() => {});
               }
+              setBitPerfect(true);
+              showToast("Bit-perfect on — takes effect next track");
             })
-            .catch(() => {});
+            .catch(() => {
+              store.set(exclusiveModeAtom, false);
+              showToast("Exclusive output is not available", "error");
+            });
+          return;
         }
         setBitPerfect(true);
         showToast("Bit-perfect on — takes effect next track");

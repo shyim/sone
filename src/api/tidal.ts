@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { SignalPath } from "../atoms/playback";
+import type { AudioCapabilities, SignalPath } from "../atoms/playback";
 import type {
   AlbumDetail,
   AlbumPageCached,
@@ -1098,7 +1098,10 @@ export async function updateProfileMeta(
   await invoke("update_profile_meta", { artistId, name, handle, dryRun });
 }
 
-export async function updateProfileBio(bioId: string, text: string): Promise<void> {
+export async function updateProfileBio(
+  bioId: string,
+  text: string,
+): Promise<void> {
   await invoke("update_profile_bio", { bioId, text });
 }
 
@@ -1206,4 +1209,8 @@ export async function loadPlaybackQueue(): Promise<string | null> {
 
 export async function getSignalPath(): Promise<SignalPath> {
   return invoke<SignalPath>("get_signal_path");
+}
+
+export async function getAudioCapabilities(): Promise<AudioCapabilities> {
+  return invoke<AudioCapabilities>("get_audio_capabilities");
 }

@@ -473,11 +473,12 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), SoneError> {
 /// purges them) and does NOT lock `tidal_client` (callers hold that lock).
 pub(crate) async fn restore_session_services(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let discord_rpc = state.load_settings().map(|s| s.discord_rpc).unwrap_or(false);
+    let discord_rpc = state
+        .load_settings()
+        .map(|s| s.discord_rpc)
+        .unwrap_or(false);
     if discord_rpc {
-        state
-            .discord
-            .send(crate::discord::DiscordCommand::Connect);
+        state.discord.send(crate::discord::DiscordCommand::Connect);
     }
     crate::mcp::ensure_mcp_started(app).await;
 }
@@ -660,20 +661,7 @@ pub async fn start_pkce_login_window(app: AppHandle) -> Result<(), SoneError> {
         })
         .build()
         .map_err(|e| SoneError::NotConfigured(format!("Failed to create login window: {}", e)))?;
-
-    // Deny all WebKit permission prompts (camera/mic/geolocation/notifications).
-    // Tidal's Turnstile human-check can request the camera; login works fine without it.
-    #[cfg(target_os = "linux")]
-    {
-        use webkit2gtk::{PermissionRequestExt, WebViewExt};
-        let _ = window.with_webview(|webview| {
-            let wv: webkit2gtk::WebView = webview.inner();
-            wv.connect_permission_request(|_wv, request| {
-                request.deny();
-                true
-            });
-        });
-    }
+    crate::platform::deny_webview_permission_prompts(&window);
 
     Ok(())
 }

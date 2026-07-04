@@ -53,6 +53,17 @@ export interface SignalPath {
 
 export const signalPathAtom = atom<SignalPath | null>(null);
 
+export interface AudioCapabilities {
+  backend: string;
+  nativePlayback: boolean;
+  exclusiveMode: boolean;
+  bitPerfect: boolean;
+  gapless: boolean;
+  deviceSelection: boolean;
+}
+
+export const audioCapabilitiesAtom = atom<AudioCapabilities | null>(null);
+
 export const isPlayingAtom = atom(false);
 export const currentTrackAtom = atom<Track | null>(null);
 export const volumeAtom = atomWithStorage("sone.volume.v1", 1.0, undefined, {

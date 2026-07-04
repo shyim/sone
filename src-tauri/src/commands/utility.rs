@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
-use tauri::{Manager, State};
+use tauri::State;
 
 use super::playback::compute_norm_gain;
-use crate::audio::AudioDevice;
+use crate::platform::{AudioCapabilities, AudioDevice};
 use crate::cache::{CacheResult, CacheTier};
 use crate::AppState;
 use crate::SignalPath;
@@ -16,7 +16,12 @@ pub fn open_log_folder() -> Result<(), String> {
         .map(|d| d.join("sone").join("logs"))
         .ok_or_else(|| "could not resolve config directory".to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
         .arg(&dir)
         .spawn()
         .map(|_| ())
@@ -36,12 +41,11 @@ pub fn refresh_signal_path(state: State<'_, AppState>) -> SignalPath {
 
 #[tauri::command]
 pub async fn update_tray_tooltip(app: tauri::AppHandle, text: String) -> Result<String, SoneError> {
-    #[cfg(target_os = "linux")]
-    if let Some(tray_handle) = app.try_state::<crate::tray::TrayHandle>() {
-        tray_handle.inner().update_tooltip(text).await;
-        return Ok("updated".into());
+    if crate::platform::update_tray_tooltip(&app, text).await {
+        Ok("updated".into())
+    } else {
+        Ok("tray not available".into())
     }
-    Ok("tray not available".into())
 }
 
 #[tauri::command]
@@ -163,7 +167,15 @@ pub fn get_exclusive_mode(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub fn set_exclusive_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
-    state.exclusive_mode.store(enabled, Ordering::Relaxed);
+    let capabilities = crate::platform::audio_capabilities();
+    if enabled && !capabilities.exclusive_mode {
+        return Err(SoneError::Audio(
+            "exclusive output is not supported on this platform".into(),
+        ));
+    }
+
+    let previous_exclusive = state.exclusive_mode.load(Ordering::Relaxed);
+    let previous_bit_perfect = state.bit_perfect.load(Ordering::Relaxed);
 
     if !enabled {
         state.bit_perfect.store(false, Ordering::Relaxed);
@@ -174,10 +186,29 @@ pub fn set_exclusive_mode(state: State<'_, AppState>, enabled: bool) -> Result<(
     }
 
     let device = state.exclusive_device.lock().unwrap().clone();
-    state
-        .audio_player
-        .set_exclusive_mode(enabled, device)
-        .map_err(SoneError::Audio)?;
+    if let Err(error) = state.audio_player.set_exclusive_mode(enabled, device) {
+        state
+            .exclusive_mode
+            .store(previous_exclusive, Ordering::Relaxed);
+        state
+            .bit_perfect
+            .store(previous_bit_perfect, Ordering::Relaxed);
+        let previous_device = state.exclusive_device.lock().unwrap().clone();
+        state
+            .audio_player
+            .set_exclusive_mode(previous_exclusive, previous_device)
+            .ok();
+        state
+            .audio_player
+            .set_bit_perfect(previous_bit_perfect)
+            .ok();
+        state
+            .signal_path
+            .set_audio_modes(previous_exclusive, previous_bit_perfect);
+        return Err(SoneError::Audio(error));
+    }
+
+    state.exclusive_mode.store(enabled, Ordering::Relaxed);
 
     let mut settings = state.load_settings().unwrap_or_default();
     settings.exclusive_mode = enabled;
@@ -195,21 +226,71 @@ pub fn get_bit_perfect(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub fn set_bit_perfect(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
-    state.bit_perfect.store(enabled, Ordering::Relaxed);
-
-    if enabled && !state.exclusive_mode.load(Ordering::Relaxed) {
-        state.exclusive_mode.store(true, Ordering::Relaxed);
-        let device = state.exclusive_device.lock().unwrap().clone();
-        state
-            .audio_player
-            .set_exclusive_mode(true, device)
-            .map_err(SoneError::Audio)?;
+    let capabilities = crate::platform::audio_capabilities();
+    if enabled && !capabilities.bit_perfect {
+        return Err(SoneError::Audio(
+            "bit-perfect output is not supported on this platform".into(),
+        ));
     }
 
-    state
-        .audio_player
-        .set_bit_perfect(enabled)
-        .map_err(SoneError::Audio)?;
+    let previous_exclusive = state.exclusive_mode.load(Ordering::Relaxed);
+    let previous_bit_perfect = state.bit_perfect.load(Ordering::Relaxed);
+
+    if enabled && !state.exclusive_mode.load(Ordering::Relaxed) {
+        if !capabilities.exclusive_mode {
+            return Err(SoneError::Audio(
+                "bit-perfect output requires exclusive output, which is not supported on this platform"
+                    .into(),
+            ));
+        }
+        state.exclusive_mode.store(true, Ordering::Relaxed);
+        let device = state.exclusive_device.lock().unwrap().clone();
+        if let Err(error) = state.audio_player.set_exclusive_mode(true, device) {
+            state
+                .exclusive_mode
+                .store(previous_exclusive, Ordering::Relaxed);
+            state
+                .bit_perfect
+                .store(previous_bit_perfect, Ordering::Relaxed);
+            let previous_device = state.exclusive_device.lock().unwrap().clone();
+            state
+                .audio_player
+                .set_exclusive_mode(previous_exclusive, previous_device)
+                .ok();
+            state
+                .audio_player
+                .set_bit_perfect(previous_bit_perfect)
+                .ok();
+            state
+                .signal_path
+                .set_audio_modes(previous_exclusive, previous_bit_perfect);
+            return Err(SoneError::Audio(error));
+        }
+    }
+
+    if let Err(error) = state.audio_player.set_bit_perfect(enabled) {
+        state
+            .exclusive_mode
+            .store(previous_exclusive, Ordering::Relaxed);
+        state
+            .bit_perfect
+            .store(previous_bit_perfect, Ordering::Relaxed);
+        let previous_device = state.exclusive_device.lock().unwrap().clone();
+        state
+            .audio_player
+            .set_exclusive_mode(previous_exclusive, previous_device)
+            .ok();
+        state
+            .audio_player
+            .set_bit_perfect(previous_bit_perfect)
+            .ok();
+        state
+            .signal_path
+            .set_audio_modes(previous_exclusive, previous_bit_perfect);
+        return Err(SoneError::Audio(error));
+    }
+
+    state.bit_perfect.store(enabled, Ordering::Relaxed);
 
     let mut settings = state.load_settings().unwrap_or_default();
     settings.bit_perfect = enabled;
@@ -227,11 +308,21 @@ pub fn get_gapless(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub fn get_gapless_supported() -> bool {
-    crate::audio::gapless_supported()
+    crate::platform::audio_capabilities().gapless
+}
+
+#[tauri::command]
+pub fn get_audio_capabilities() -> AudioCapabilities {
+    crate::platform::audio_capabilities()
 }
 
 #[tauri::command]
 pub fn set_gapless(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
+    if enabled && !crate::platform::audio_capabilities().gapless {
+        return Err(SoneError::Audio(
+            "gapless playback is not supported by this audio backend".into(),
+        ));
+    }
     state.gapless.store(enabled, Ordering::Relaxed);
     state
         .audio_player
@@ -267,6 +358,12 @@ pub fn get_exclusive_device(state: State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 pub fn set_exclusive_device(state: State<'_, AppState>, device: String) -> Result<(), SoneError> {
+    if !crate::platform::audio_capabilities().device_selection {
+        return Err(SoneError::Audio(
+            "audio device selection is not supported on this platform".into(),
+        ));
+    }
+
     *state.exclusive_device.lock().unwrap() = Some(device.clone());
 
     let enabled = state.exclusive_mode.load(Ordering::Relaxed);
@@ -289,7 +386,7 @@ pub fn list_audio_devices(state: State<'_, AppState>) -> Result<Vec<AudioDevice>
     }
 
     // First call: probe directly (not via audio thread) and cache
-    let devices = crate::audio::list_alsa_devices().map_err(SoneError::Audio)?;
+    let devices = crate::platform::list_alsa_devices().map_err(SoneError::Audio)?;
     *state.cached_audio_devices.lock().unwrap() = Some(devices.clone());
     Ok(devices)
 }
@@ -305,9 +402,7 @@ pub fn get_discord_rpc(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 pub fn set_discord_rpc(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
     if enabled {
-        state
-            .discord
-            .send(crate::discord::DiscordCommand::Connect);
+        state.discord.send(crate::discord::DiscordCommand::Connect);
     } else {
         state
             .discord
@@ -341,10 +436,7 @@ pub fn set_discord_status_text(state: State<'_, AppState>, text: String) -> Resu
 
 #[tauri::command]
 pub fn get_proxy_settings(state: State<'_, AppState>) -> crate::ProxySettings {
-    state
-        .load_settings()
-        .map(|s| s.proxy)
-        .unwrap_or_default()
+    state.load_settings().map(|s| s.proxy).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -388,9 +480,7 @@ pub async fn uninhibit_idle(state: State<'_, AppState>) -> Result<(), SoneError>
 }
 
 #[tauri::command]
-pub async fn test_proxy_connection(
-    settings: crate::ProxySettings,
-) -> Result<String, String> {
+pub async fn test_proxy_connection(settings: crate::ProxySettings) -> Result<String, String> {
     let client = crate::tidal_api::build_http_client(&settings)
         .map_err(|e| format!("Failed to create client: {e}"))?;
 
@@ -424,10 +514,7 @@ pub fn get_enable_logging() -> bool {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return true;
     };
-    match text.trim() {
-        "false" => false,
-        _ => true,
-    }
+    !matches!(text.trim(), "false")
 }
 
 #[tauri::command]

@@ -12,7 +12,10 @@ pub fn build_http_client(proxy: &ProxySettings) -> Result<Client, reqwest::Error
 
     if proxy.enabled && !proxy.host.is_empty() && proxy.port > 0 {
         // Reject hosts with characters that could break URL parsing
-        if proxy.host.contains(|c: char| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace()) {
+        if proxy
+            .host
+            .contains(|c: char| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace())
+        {
             return builder.build(); // return client without proxy if host is invalid
         }
 
@@ -422,7 +425,11 @@ impl From<TidalPlaylistRaw> for TidalPlaylist {
             duration: raw.duration,
             last_updated: raw.last_updated,
             access_type: raw.public_playlist.map(|p| {
-                if p { "PUBLIC".to_string() } else { "UNLISTED".to_string() }
+                if p {
+                    "PUBLIC".to_string()
+                } else {
+                    "UNLISTED".to_string()
+                }
             }),
         }
     }
@@ -499,6 +506,236 @@ pub struct StreamInfo {
     pub track_replay_gain: Option<f64>,
     #[serde(default)]
     pub track_peak_amplitude: Option<f64>,
+}
+
+fn extract_dash_direct_url(manifest: &str) -> Option<String> {
+    let doc = parse_dash_manifest_for_debug(manifest).ok()?;
+    for representation in doc
+        .descendants()
+        .filter(|node| node.has_tag_name("Representation"))
+    {
+        if has_applicable_segment_list_or_template(representation) {
+            continue;
+        }
+
+        let Some(url) = resolve_base_url_for_node(representation) else {
+            continue;
+        };
+        if is_direct_http_media_url(&url) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn parse_dash_manifest_for_debug(
+    manifest: &str,
+) -> Result<roxmltree::Document<'_>, roxmltree::Error> {
+    match roxmltree::Document::parse(manifest) {
+        Ok(doc) => Ok(doc),
+        Err(e) => {
+            log::debug!(
+                "[tidal_stream]: failed to parse DASH manifest XML; manifest_len={}, error={}",
+                manifest.len(),
+                e
+            );
+            Err(e)
+        }
+    }
+}
+
+fn dash_manifest_debug_summary(manifest: &str) -> String {
+    let Ok(doc) = parse_dash_manifest_for_debug(manifest) else {
+        return format!("manifest_len={}, parse=failed", manifest.len());
+    };
+
+    let periods = count_nodes(&doc, "Period");
+    let adaptation_sets = count_nodes(&doc, "AdaptationSet");
+    let representations = count_nodes(&doc, "Representation");
+    let base_urls = count_nodes(&doc, "BaseURL");
+    let segment_bases = count_nodes(&doc, "SegmentBase");
+    let segment_templates = count_nodes(&doc, "SegmentTemplate");
+    let segment_lists = count_nodes(&doc, "SegmentList");
+
+    let repr_summaries = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("Representation"))
+        .take(6)
+        .map(representation_debug_summary)
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    format!(
+        "manifest_len={}, periods={}, adaptation_sets={}, representations={}, base_urls={}, segment_base={}, segment_template={}, segment_list={}, reprs=[{}]",
+        manifest.len(),
+        periods,
+        adaptation_sets,
+        representations,
+        base_urls,
+        segment_bases,
+        segment_templates,
+        segment_lists,
+        repr_summaries
+    )
+}
+
+fn count_nodes(doc: &roxmltree::Document<'_>, tag_name: &str) -> usize {
+    doc.descendants()
+        .filter(|node| node.has_tag_name(tag_name))
+        .count()
+}
+
+fn representation_debug_summary(node: roxmltree::Node<'_, '_>) -> String {
+    let id = node.attribute("id").unwrap_or("<none>");
+    let codecs = inherited_attribute(node, "codecs").unwrap_or("<none>");
+    let mime_type = inherited_attribute(node, "mimeType").unwrap_or("<none>");
+    let content_type = inherited_attribute(node, "contentType").unwrap_or("<none>");
+    let direct_url = resolve_base_url_for_node(node);
+    let segment_base = has_applicable_child(node, "SegmentBase");
+    let segment_template = has_applicable_child(node, "SegmentTemplate");
+    let segment_list = has_applicable_child(node, "SegmentList");
+    let skipped_for_segments = has_applicable_segment_list_or_template(node);
+    let accepted =
+        direct_url.as_deref().is_some_and(is_direct_http_media_url) && !skipped_for_segments;
+
+    format!(
+        "id={}, codecs={}, mime={}, content={}, direct_base={}, segment_base={}, segment_template={}, segment_list={}, skipped_for_segments={}, accepted={}",
+        truncate_log_field(id, 48),
+        truncate_log_field(codecs, 64),
+        truncate_log_field(mime_type, 48),
+        truncate_log_field(content_type, 32),
+        direct_url
+            .as_deref()
+            .map(redact_url_for_log)
+            .unwrap_or_else(|| "<none>".into()),
+        segment_base,
+        segment_template,
+        segment_list,
+        skipped_for_segments,
+        accepted
+    )
+}
+
+fn inherited_attribute<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    node.ancestors()
+        .chain(std::iter::once(node))
+        .filter(|ancestor| {
+            ancestor.is_element()
+                && matches!(
+                    ancestor.tag_name().name(),
+                    "MPD" | "Period" | "AdaptationSet" | "Representation"
+                )
+        })
+        .filter_map(|ancestor| ancestor.attribute(name))
+        .last()
+}
+
+fn has_applicable_child(node: roxmltree::Node<'_, '_>, tag_name: &str) -> bool {
+    node.ancestors()
+        .chain(std::iter::once(node))
+        .any(|ancestor| {
+            if !matches!(
+                ancestor.tag_name().name(),
+                "MPD" | "Period" | "AdaptationSet" | "Representation"
+            ) {
+                return false;
+            }
+            ancestor
+                .children()
+                .any(|child| child.is_element() && child.tag_name().name() == tag_name)
+        })
+}
+
+fn redact_url_for_log(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return format!("<relative:{}>", truncate_log_field(raw, 80));
+    };
+
+    let host = url.host_str().unwrap_or("<no-host>");
+    let last_segment = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or("<none>");
+    let query_marker = if url.query().is_some() {
+        "?<redacted>"
+    } else {
+        ""
+    };
+
+    format!(
+        "{}://{}/.../{}{}",
+        url.scheme(),
+        host,
+        truncate_log_field(last_segment, 80),
+        query_marker
+    )
+}
+
+fn truncate_log_field(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in value.chars().enumerate() {
+        if idx == max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn has_applicable_segment_list_or_template(node: roxmltree::Node<'_, '_>) -> bool {
+    has_applicable_child(node, "SegmentTemplate") || has_applicable_child(node, "SegmentList")
+}
+
+fn resolve_base_url_for_node(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let mut chain: Vec<_> = node
+        .ancestors()
+        .filter(|ancestor| {
+            ancestor.is_element()
+                && matches!(
+                    ancestor.tag_name().name(),
+                    "MPD" | "Period" | "AdaptationSet"
+                )
+        })
+        .collect();
+    chain.reverse();
+    chain.push(node);
+
+    let mut current: Option<reqwest::Url> = None;
+    for scope in chain {
+        let Some(base_url) = direct_child_text(scope, "BaseURL") else {
+            continue;
+        };
+        let parsed = match current {
+            Some(ref current) => current.join(&base_url).ok(),
+            None => reqwest::Url::parse(&base_url).ok(),
+        }?;
+        current = Some(parsed);
+    }
+
+    current.map(|url| url.to_string())
+}
+
+fn direct_child_text(node: roxmltree::Node<'_, '_>, tag_name: &str) -> Option<String> {
+    node.children()
+        .find(|child| child.is_element() && child.tag_name().name() == tag_name)
+        .and_then(|child| child.text())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_direct_http_media_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+
+    let path = url.path().to_ascii_lowercase();
+    !path.ends_with('/') && !path.ends_with(".mpd")
 }
 
 // ==================== v2 Home Feed MIX types ====================
@@ -1402,8 +1639,9 @@ impl TidalClient {
             total_number_of_items: u32,
         }
 
-        let data: Resp = serde_json::from_str(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, &body[..body.len().min(500)])))?;
+        let data: Resp = serde_json::from_str(&body).map_err(|e| {
+            SoneError::Parse(format!("{} - Body: {}", e, &body[..body.len().min(500)]))
+        })?;
         let playlists: Vec<TidalPlaylist> = data.items.into_iter().map(|p| p.into()).collect();
         Ok(PaginatedResponse {
             items: playlists,
@@ -1847,10 +2085,7 @@ impl TidalClient {
             params.push(("orderDirection", od));
         }
         let body = self
-            .api_get_body(
-                &format!("/playlists/{}/tracks", playlist_id),
-                &params,
-            )
+            .api_get_body(&format!("/playlists/{}/tracks", playlist_id), &params)
             .await?;
 
         #[derive(Deserialize)]
@@ -1918,8 +2153,9 @@ impl TidalClient {
             limit: u32,
         }
 
-        let data: RecommendationsResponse = serde_json::from_str(&body)
-            .map_err(|e| SoneError::Parse(format!("{} - Body: {}", e, &body[..body.len().min(500)])))?;
+        let data: RecommendationsResponse = serde_json::from_str(&body).map_err(|e| {
+            SoneError::Parse(format!("{} - Body: {}", e, &body[..body.len().min(500)]))
+        })?;
 
         let mut tracks: Vec<TidalTrack> = data.items.into_iter().map(|w| w.item).collect();
         for t in &mut tracks {
@@ -2734,6 +2970,7 @@ impl TidalClient {
 
     /// Fetch playlist folders from v2/my-collection/playlists/folders.
     /// Returns raw JSON so we can capture the full response shape.
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_playlist_folders(
         &mut self,
         folder_id: &str,
@@ -2764,9 +3001,7 @@ impl TidalClient {
         if !cursor.is_empty() {
             params.push(("cursor", cursor));
         }
-        let body = self
-            .api_get_body(&url, &params)
-            .await?;
+        let body = self.api_get_body(&url, &params).await?;
 
         log::debug!(
             "[get_playlist_folders]: body_preview={}",
@@ -3094,11 +3329,22 @@ impl TidalClient {
                 .codecs
                 .map(|c| c.to_uppercase().split('.').next().unwrap_or("").to_string());
 
-            manifest_data
+            let url = manifest_data
                 .urls
                 .into_iter()
                 .next()
-                .ok_or(SoneError::Parse("No URL in BTS manifest".into()))?
+                .ok_or(SoneError::Parse("No URL in BTS manifest".into()))?;
+            log::debug!(
+                "[tidal_stream]: BTS stream resolved; track_id={}, requested_quality={}, response_quality={:?}, codec={:?}, bit_depth={:?}, sample_rate={:?}, url={}",
+                track_id,
+                quality,
+                data.audio_quality,
+                codec,
+                data.bit_depth,
+                data.sample_rate,
+                redact_url_for_log(&url)
+            );
+            url
         }
         // Handle DASH/MPD format — return raw manifest for GStreamer
         else if data.manifest_mime_type.contains("dash+xml") {
@@ -3114,9 +3360,27 @@ impl TidalClient {
                     });
                 }
             }
+            let direct_url = extract_dash_direct_url(&manifest_str).unwrap_or_default();
+            let redacted_direct_url = if direct_url.is_empty() {
+                "<none>".into()
+            } else {
+                redact_url_for_log(&direct_url)
+            };
+            log::debug!(
+                "[tidal_stream]: DASH stream resolved; track_id={}, requested_quality={}, response_quality={:?}, codec={:?}, bit_depth={:?}, sample_rate={:?}, manifest_mime_type={}, extracted_direct_url={}, {}",
+                track_id,
+                quality,
+                data.audio_quality,
+                codec,
+                data.bit_depth,
+                data.sample_rate,
+                data.manifest_mime_type,
+                redacted_direct_url,
+                dash_manifest_debug_summary(&manifest_str)
+            );
 
             return Ok(StreamInfo {
-                url: String::new(),
+                url: direct_url,
                 codec,
                 bit_depth: data.bit_depth,
                 sample_rate: data.sample_rate,
@@ -3124,7 +3388,7 @@ impl TidalClient {
                 audio_mode: None,
                 asset_presentation: None,
                 manifest: Some(manifest_str),
-                manifest_mime_type: None,
+                manifest_mime_type: Some(data.manifest_mime_type),
                 manifest_hash: None,
                 track_id: None,
                 album_replay_gain: data.album_replay_gain,
@@ -3201,11 +3465,8 @@ impl TidalClient {
 
     pub async fn get_track(&mut self, track_id: u64) -> Result<serde_json::Value, SoneError> {
         let cc = self.country_code.clone();
-        self.api_get(
-            &format!("/tracks/{}", track_id),
-            &[("countryCode", &cc)],
-        )
-        .await
+        self.api_get(&format!("/tracks/{}", track_id), &[("countryCode", &cc)])
+            .await
     }
 
     pub async fn get_track_credits(
@@ -4280,8 +4541,14 @@ impl TidalClient {
                     "MIX_HEADER" => {
                         if let Some(mix) = module.get("mix") {
                             title = mix.get("title").and_then(|t| t.as_str()).map(String::from);
-                            subtitle = mix.get("subTitle").and_then(|s| s.as_str()).map(String::from);
-                            mix_type = mix.get("mixType").and_then(|t| t.as_str()).map(String::from);
+                            subtitle = mix
+                                .get("subTitle")
+                                .and_then(|s| s.as_str())
+                                .map(String::from);
+                            mix_type = mix
+                                .get("mixType")
+                                .and_then(|t| t.as_str())
+                                .map(String::from);
                             // Extract image URL from images.LARGE.url (or MEDIUM, SMALL)
                             if let Some(images) = mix.get("images") {
                                 image = images
@@ -4295,13 +4562,16 @@ impl TidalClient {
                         }
                     }
                     "TRACK_LIST" => {
-                        if let Some(items) = module.get("pagedList")
+                        if let Some(items) = module
+                            .get("pagedList")
                             .and_then(|p| p.get("items"))
                             .and_then(|i| i.as_array())
                         {
                             tracks = items
                                 .iter()
-                                .filter_map(|item| serde_json::from_value::<TidalTrack>(item.clone()).ok())
+                                .filter_map(|item| {
+                                    serde_json::from_value::<TidalTrack>(item.clone()).ok()
+                                })
                                 .collect();
                             for t in &mut tracks {
                                 t.backfill_artist();
@@ -4773,7 +5043,8 @@ impl TidalClient {
         let body = self
             .api_get_body(&format!("/users/{}", user_id), &[("countryCode", &cc)])
             .await?;
-        let json: Value = serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
+        let json: Value =
+            serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
         Ok(json.get("artistId").and_then(|v| v.as_u64()))
     }
 
@@ -4846,11 +5117,7 @@ impl TidalClient {
 
     /// Best-effort follower/fan count. Tries the social-host profile endpoint
     /// first, then the openapi followers relationship.
-    async fn fetch_fan_count(
-        &mut self,
-        user_id: u64,
-        artist_id: &str,
-    ) -> Result<u32, SoneError> {
+    async fn fetch_fan_count(&mut self, user_id: u64, artist_id: &str) -> Result<u32, SoneError> {
         let primary = self
             .api_get_body(
                 &format!("https://api.tidal.com/v2/profiles/{}", user_id),
@@ -4874,7 +5141,8 @@ impl TidalClient {
                 &[("countryCode", &self.country_code.clone())],
             )
             .await?;
-        let json: Value = serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
+        let json: Value =
+            serde_json::from_str(&body).map_err(|e| SoneError::Parse(e.to_string()))?;
         let count = json
             .get("data")
             .and_then(|d| d.as_array())
@@ -4920,7 +5188,10 @@ impl TidalClient {
         });
         let response = self
             .client
-            .patch(format!("{}/artistBiographies/{}", TIDAL_OPENAPI_URL, bio_id))
+            .patch(format!(
+                "{}/artistBiographies/{}",
+                TIDAL_OPENAPI_URL, bio_id
+            ))
             .header("Authorization", format!("Bearer {}", tokens.access_token))
             .header("Content-Type", "application/vnd.api+json")
             .header("x-tidal-client-version", TIDAL_CLIENT_VERSION)
@@ -5506,6 +5777,72 @@ fn parse_public_playlists(body: &str) -> Result<Vec<ProfilePlaylist>, SoneError>
 }
 
 #[cfg(test)]
+mod stream_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_direct_url_from_dash_segment_base() {
+        let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period>
+    <AdaptationSet mimeType="audio/mp4">
+      <Representation id="audio" bandwidth="1411000" codecs="flac">
+        <BaseURL>https://audio-cdn.example/track.flac?token=a&amp;b=2</BaseURL>
+        <SegmentBase indexRange="100-200">
+          <Initialization range="0-99"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        assert_eq!(
+            extract_dash_direct_url(manifest).as_deref(),
+            Some("https://audio-cdn.example/track.flac?token=a&b=2")
+        );
+    }
+
+    #[test]
+    fn resolves_nested_dash_base_urls() {
+        let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <BaseURL>https://audio-cdn.example/media/</BaseURL>
+  <Period>
+    <AdaptationSet>
+      <BaseURL>albums/</BaseURL>
+      <Representation id="audio">
+        <BaseURL>track.m4a</BaseURL>
+        <SegmentBase/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        assert_eq!(
+            extract_dash_direct_url(manifest).as_deref(),
+            Some("https://audio-cdn.example/media/albums/track.m4a")
+        );
+    }
+
+    #[test]
+    fn rejects_segment_template_manifests() {
+        let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period>
+    <AdaptationSet>
+      <SegmentTemplate initialization="init.mp4" media="$Number$.m4s"/>
+      <Representation id="audio">
+        <BaseURL>https://audio-cdn.example/segments/</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        assert_eq!(extract_dash_direct_url(manifest), None);
+    }
+}
+
+#[cfg(test)]
 mod home_tab_tests {
     use super::*;
     use serde_json::json;
@@ -5583,7 +5920,10 @@ mod profile_tests {
         assert_eq!(parts.bio.as_deref(), Some("A short bio."));
         assert_eq!(parts.bio_id.as_deref(), Some("bio-1"));
         assert_eq!(parts.artwork_id.as_deref(), Some("art-1"));
-        assert_eq!(parts.blur_hash.as_deref(), Some("L6Pj0^jE.AyE_3t7t7R**0o#DgR4"));
+        assert_eq!(
+            parts.blur_hash.as_deref(),
+            Some("L6Pj0^jE.AyE_3t7t7R**0o#DgR4")
+        );
         assert_eq!(parts.palette, vec!["#112233", "#445566"]);
         let widths: Vec<u32> = parts
             .picture_files
@@ -5694,13 +6034,21 @@ mod profile_tests {
     #[test]
     fn build_external_links_body_maps_href_and_type() {
         let links = vec![
-            ExternalLink { href: "https://instagram.com/me".into(), link_type: "INSTAGRAM".into() },
-            ExternalLink { href: "https://me.com".into(), link_type: "OFFICIAL_HOMEPAGE".into() },
+            ExternalLink {
+                href: "https://instagram.com/me".into(),
+                link_type: "INSTAGRAM".into(),
+            },
+            ExternalLink {
+                href: "https://me.com".into(),
+                link_type: "OFFICIAL_HOMEPAGE".into(),
+            },
         ];
         let body = build_external_links_body(42, &links);
         assert_eq!(body["data"]["type"], "artists");
         assert_eq!(body["data"]["id"], "42");
-        let arr = body["data"]["attributes"]["externalLinks"].as_array().unwrap();
+        let arr = body["data"]["attributes"]["externalLinks"]
+            .as_array()
+            .unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["href"], "https://instagram.com/me");
         assert_eq!(arr[0]["meta"]["type"], "INSTAGRAM");
@@ -5710,7 +6058,9 @@ mod profile_tests {
     #[test]
     fn build_external_links_body_empty_clears() {
         let body = build_external_links_body(42, &[]);
-        let arr = body["data"]["attributes"]["externalLinks"].as_array().unwrap();
+        let arr = body["data"]["attributes"]["externalLinks"]
+            .as_array()
+            .unwrap();
         assert!(arr.is_empty());
     }
 

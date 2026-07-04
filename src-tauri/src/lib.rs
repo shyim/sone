@@ -1,4 +1,3 @@
-mod audio;
 pub mod cache;
 mod commands;
 mod crypto;
@@ -7,24 +6,20 @@ mod embedded_config;
 mod embedded_lastfm;
 mod embedded_librefm;
 mod error;
-mod idle_inhibit;
 pub mod logging;
-#[cfg(target_os = "linux")]
-mod mpris;
+pub mod mcp;
+mod pipeline_probe;
+pub mod platform;
 mod scrobble;
 mod signal_path;
-mod pipeline_probe;
-#[cfg(target_os = "linux")]
-mod tray;
 mod tidal_api;
-pub mod mcp;
 
 pub use error::SoneError;
 pub use signal_path::{SignalPath, SignalPathTracker};
 
-use audio::{AudioDevice, AudioPlayer};
 use cache::DiskCache;
 use crypto::Crypto;
+use platform::{AudioDevice, AudioPlayer};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -32,17 +27,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Listener, Manager};
-use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tidal_api::{AuthTokens, TidalClient};
 use tokio::sync::Mutex;
 
 mod defaults {
-    pub fn yes() -> bool { true }
-    pub fn volume() -> f32 { 1.0 }
-    pub fn mcp_enabled() -> bool { false }
-    pub fn mcp_port() -> u16 { 5577 }
-    pub fn max_quality() -> String { "HI_RES_LOSSLESS".to_string() }
+    pub fn yes() -> bool {
+        true
+    }
+    pub fn volume() -> f32 {
+        1.0
+    }
+    pub fn mcp_enabled() -> bool {
+        false
+    }
+    pub fn mcp_port() -> u16 {
+        5577
+    }
+    pub fn max_quality() -> String {
+        "HI_RES_LOSSLESS".to_string()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -67,30 +71,20 @@ pub struct ScrobbleSettings {
 /// Tracks which embedded credential pair the saved tokens belong to,
 /// so refresh-token requests use the matching client_id/secret.
 /// Only relevant when the user has not provided custom credentials.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
+    #[default]
     LoginCode,
     Pkce,
 }
 
-impl Default for AuthMethod {
-    fn default() -> Self {
-        Self::LoginCode
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyType {
+    #[default]
     Http,
     Socks5,
-}
-
-impl Default for ProxyType {
-    fn default() -> Self {
-        Self::Http
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -220,11 +214,10 @@ pub struct AppState {
     /// Current track's selected peak amplitude (linear) stored as f64 bits. NAN = no data.
     /// Album or track peak depending on playback context.
     pub last_peak_amplitude: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub mpris: mpris::MprisHandle,
+    pub media_controls: platform::MediaControls,
     pub scrobble_manager: scrobble::ScrobbleManager,
     pub discord: discord::DiscordHandle,
-    pub idle_inhibitor: Mutex<idle_inhibit::IdleInhibitor>,
+    pub idle_inhibitor: Mutex<platform::IdleInhibitor>,
     pub mcp_state: crate::mcp::McpStateRef,
     pub mcp_handle: Mutex<Option<crate::mcp::McpHandle>>,
     pub signal_path: Arc<SignalPathTracker>,
@@ -278,9 +271,7 @@ impl AppState {
                 if let Ok(json) = serde_json::to_string_pretty(s) {
                     if let Ok(encrypted) = crypto.encrypt(json.as_bytes()) {
                         if let Err(e) = fs::write(&settings_path, encrypted) {
-                            log::warn!(
-                                "[migration] failed to persist titlebar_migration_v1: {e}"
-                            );
+                            log::warn!("[migration] failed to persist titlebar_migration_v1: {e}");
                         }
                     }
                 }
@@ -312,10 +303,18 @@ impl AppState {
             .as_ref()
             .map(|s| s.volume_normalization)
             .unwrap_or(false);
-        let exclusive_mode = saved.as_ref().map(|s| s.exclusive_mode).unwrap_or(false);
-        let bit_perfect = saved.as_ref().map(|s| s.bit_perfect).unwrap_or(false);
-        let gapless = saved.as_ref().map(|s| s.gapless).unwrap_or(true);
-        let exclusive_device = saved.as_ref().and_then(|s| s.exclusive_device.clone());
+        let audio_capabilities = platform::audio_capabilities();
+        let exclusive_mode = saved.as_ref().map(|s| s.exclusive_mode).unwrap_or(false)
+            && audio_capabilities.exclusive_mode;
+        let bit_perfect = saved.as_ref().map(|s| s.bit_perfect).unwrap_or(false)
+            && audio_capabilities.bit_perfect;
+        let gapless =
+            saved.as_ref().map(|s| s.gapless).unwrap_or(true) && audio_capabilities.gapless;
+        let exclusive_device = if audio_capabilities.device_selection {
+            saved.as_ref().and_then(|s| s.exclusive_device.clone())
+        } else {
+            None
+        };
         let max_quality = saved
             .as_ref()
             .map(|s| s.max_quality.clone())
@@ -381,11 +380,10 @@ impl AppState {
             cached_audio_devices: std::sync::Mutex::new(None),
             last_replay_gain: AtomicU64::new(f64::NAN.to_bits()),
             last_peak_amplitude: AtomicU64::new(f64::NAN.to_bits()),
-            #[cfg(target_os = "linux")]
-            mpris: mpris::MprisHandle::new(app_handle),
+            media_controls: platform::MediaControls::new(app_handle),
             scrobble_manager,
             discord: discord_handle,
-            idle_inhibitor: Mutex::new(idle_inhibit::IdleInhibitor::new()),
+            idle_inhibitor: Mutex::new(platform::IdleInhibitor::new()),
             mcp_state: crate::mcp::new_state(),
             mcp_handle: Mutex::new(None),
             signal_path,
@@ -453,10 +451,7 @@ pub fn run() {
         .unwrap_or_else(|| std::path::PathBuf::from("./.sone"));
     let logging_toggle_path = sone_dir.join("logging.toggle");
     let logging_enabled = crate::logging::read_logging_preference(&logging_toggle_path);
-    let _logger_handle = crate::logging::init_logging(
-        sone_dir.join("logs"),
-        logging_enabled,
-    );
+    let _logger_handle = crate::logging::init_logging(sone_dir.join("logs"), logging_enabled);
     // Bind to a named local (not `let _ = ...`) so the handle lives until
     // the end of `run()`. flexi_logger flushes the log file on drop, so
     // the handle must outlive the Tauri event loop.
@@ -472,21 +467,17 @@ pub fn run() {
         )
         .setup(|app| {
             // Single-instance: focus existing window if launched again
-            app.handle().plugin(
-                tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            app.handle()
+                .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.show();
                         let _ = window.unminimize();
                         let _ = window.set_focus();
                     }
-                }),
-            )?;
+                }))?;
             // Deep link: register tidal:// scheme handler
             app.handle().plugin(tauri_plugin_deep_link::init())?;
-            #[cfg(target_os = "linux")]
-            if let Err(e) = app.deep_link().register_all() {
-                log::warn!("Deep link registration failed: {e}");
-            }
+            platform::register_deep_links(app);
 
             app.manage(AppState::new(app.handle().clone()));
 
@@ -522,7 +513,7 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    if let Ok(devices) = crate::audio::list_alsa_devices() {
+                    if let Ok(devices) = crate::platform::list_alsa_devices() {
                         let state = handle.state::<AppState>();
                         *state.cached_audio_devices.lock().unwrap() = Some(devices);
                     }
@@ -535,14 +526,13 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<AppState>();
                     if let Some(settings) = state.load_settings() {
-                        let http_client = crate::tidal_api::build_http_client(
-                            &settings.proxy
-                        ).unwrap_or_else(|_| {
-                            reqwest::Client::builder()
-                                .timeout(std::time::Duration::from_secs(30))
-                                .build()
-                                .unwrap()
-                        });
+                        let http_client = crate::tidal_api::build_http_client(&settings.proxy)
+                            .unwrap_or_else(|_| {
+                                reqwest::Client::builder()
+                                    .timeout(std::time::Duration::from_secs(30))
+                                    .build()
+                                    .unwrap()
+                            });
 
                         // Last.fm
                         if let Some(ref creds) = settings.scrobble.lastfm {
@@ -590,8 +580,9 @@ pub fn run() {
 
                         // ListenBrainz
                         if let Some(ref creds) = settings.scrobble.listenbrainz {
-                            let provider =
-                                crate::scrobble::listenbrainz::ListenBrainzProvider::new(http_client.clone());
+                            let provider = crate::scrobble::listenbrainz::ListenBrainzProvider::new(
+                                http_client.clone(),
+                            );
                             provider
                                 .set_token(creds.token.clone(), creds.username.clone())
                                 .await;
@@ -669,26 +660,8 @@ pub fn run() {
                     let _ = window.set_icon(icon);
                 }
 
-                // WebKitGTK rendering settings for Linux
-                #[cfg(target_os = "linux")]
-                {
-                    use webkit2gtk::{SettingsExt, WebViewExt};
-                    window
-                        .with_webview(|webview| {
-                            let wv = webview.inner();
-                            if let Some(settings) = wv.settings() {
-                                // Use OnDemand (default) — Always can cause severe lag
-                                // on dual-GPU systems (NVIDIA + iGPU) with WebKitGTK
-                                settings.set_hardware_acceleration_policy(
-                                    webkit2gtk::HardwareAccelerationPolicy::OnDemand,
-                                );
-                                settings.set_enable_webgl(true);
-                                settings.set_enable_smooth_scrolling(true);
-                            }
-                        })
-                        .ok();
-                }
-                
+                platform::tune_main_webview(&window);
+
                 // tauri.conf.json sets decorations: false, so the window is
                 // born without GTK CSD. Only re-enable native chrome if the
                 // user has explicitly opted in via the escape-hatch toggle.
@@ -701,9 +674,7 @@ pub fn run() {
                 let _ = window.show();
             }
 
-            // System tray icon (ksni — native D-Bus StatusNotifierItem)
-            #[cfg(target_os = "linux")]
-            tray::setup(app);
+            platform::setup_tray(app);
 
             // Global media key shortcuts (non-fatal)
             if let Err(e) = app.handle().plugin(
@@ -743,45 +714,30 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    if window.label() == "main" {
-                        let app = window.app_handle();
-                        let state = app.state::<AppState>();
-                        if state.minimize_to_tray.load(Ordering::Relaxed) {
-                            api.prevent_close();
-                            let _ = window.hide();
-                        }
-                    } else if window.label() == "miniplayer" {
-                        let _ = window.app_handle().emit_to("main", "miniplayer-closed", ());
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    if state.minimize_to_tray.load(Ordering::Relaxed) {
+                        api.prevent_close();
+                        let _ = window.hide();
                     }
+                } else if window.label() == "miniplayer" {
+                    let _ = window.app_handle().emit_to("main", "miniplayer-closed", ());
                 }
-                tauri::WindowEvent::Destroyed => {
-                    if window.label() == "miniplayer" {
-                        let _ = window.app_handle().emit_to("main", "miniplayer-closed", ());
-                    } else if window.label() == "pkce-login" {
-                        commands::auth::on_pkce_window_closed(window.app_handle());
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                tauri::WindowEvent::Focused(true) => {
-                    if window.label() == "miniplayer" {
-                        if let Some(ww) = window.app_handle().get_webview_window("miniplayer") {
-                            let _ = ww.with_webview(|webview| {
-                                use gtk::prelude::WidgetExt;
-                                let wv: webkit2gtk::WebView = webview.inner();
-                                if let Some(toplevel) = wv.toplevel() {
-                                    if let Some(gdk_win) = toplevel.window() {
-                                        gdk_win.set_shadow_width(12, 12, 12, 12);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                _ => {}
             }
+            tauri::WindowEvent::Destroyed => {
+                if window.label() == "miniplayer" {
+                    let _ = window.app_handle().emit_to("main", "miniplayer-closed", ());
+                } else if window.label() == "pkce-login" {
+                    commands::auth::on_pkce_window_closed(window.app_handle());
+                }
+            }
+            tauri::WindowEvent::Focused(true) => {
+                platform::on_window_focused(window);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             // auth
@@ -923,6 +879,7 @@ pub fn run() {
             commands::utility::get_volume_normalization,
             commands::utility::set_volume_normalization,
             commands::utility::update_tray_tooltip,
+            commands::utility::get_audio_capabilities,
             commands::utility::get_exclusive_mode,
             commands::utility::set_exclusive_mode,
             commands::utility::get_bit_perfect,
@@ -959,7 +916,9 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 let state = app.state::<AppState>();
-                state.discord.send(crate::discord::DiscordCommand::Disconnect);
+                state
+                    .discord
+                    .send(crate::discord::DiscordCommand::Disconnect);
                 tauri::async_runtime::block_on(async {
                     state.idle_inhibitor.lock().await.uninhibit().await;
                     state.scrobble_manager.flush().await;

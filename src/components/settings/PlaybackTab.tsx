@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
 import { useAtom, useAtomValue, useStore } from "jotai";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  audioCapabilitiesAtom,
   autoplayAtom,
   bitPerfectAtom,
   volumeNormalizationAtom,
@@ -32,15 +32,10 @@ export default function PlaybackTab() {
   const [gapless, setGapless] = useAtom(gaplessAtom);
   const bitPerfect = useAtomValue(bitPerfectAtom);
   const exclusiveMode = useAtomValue(exclusiveModeAtom);
-  const [gaplessSupported, setGaplessSupported] = useState(false);
+  const audioCapabilities = useAtomValue(audioCapabilitiesAtom);
   const store = useStore();
 
-  useEffect(() => {
-    invoke<boolean>("get_gapless_supported")
-      .then(setGaplessSupported)
-      .catch(() => {});
-  }, []);
-
+  const gaplessSupported = audioCapabilities?.gapless ?? false;
   const gaplessDisabled = !gaplessSupported || exclusiveMode || bitPerfect;
 
   return (
@@ -85,7 +80,7 @@ export default function PlaybackTab() {
             !gaplessDisabled
               ? undefined
               : !gaplessSupported
-                ? "Requires GStreamer 1.24 or newer"
+                ? "Not supported by the current audio backend"
                 : "Available in normal mode only"
           }
         >
@@ -95,7 +90,9 @@ export default function PlaybackTab() {
             onClick={async () => {
               const next = !gapless;
               setGapless(next);
-              await invoke("set_gapless", { enabled: next }).catch(() => {});
+              await invoke("set_gapless", { enabled: next }).catch(() => {
+                setGapless(!next);
+              });
             }}
           >
             <Toggle

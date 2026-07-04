@@ -86,15 +86,17 @@ pub async fn resolve_play_uri(
         stream_info.codec, stream_info.manifest.is_some()
     );
 
-    let is_dash = stream_info.manifest.is_some();
-    let uri = if let Some(ref mpd) = stream_info.manifest {
-        // DASH: pass MPD manifest as a data URI for GStreamer's dashdemux.
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(mpd.as_bytes());
-        format!("data:application/dash+xml;base64,{}", b64)
+    let (uri, is_dash) = if let Some(ref mpd) = stream_info.manifest {
+        crate::platform::dash_play_uri(
+            &state.cache_dir,
+            track_id,
+            mpd,
+            stream_info.manifest_mime_type.as_deref(),
+            &stream_info.url,
+        )?
     } else {
         // BTS: direct URL.
-        stream_info.url.clone()
+        (stream_info.url.clone(), false)
     };
 
     // Select replay gain + peak based on playback context (album vs mixed queue)
@@ -151,7 +153,9 @@ pub async fn play_tidal_track(
         resolve_play_uri(state.inner(), track_id, use_track_gain).await?;
 
     // Store selected values for live toggle
-    state.last_replay_gain.store(rg.to_bits(), Ordering::Relaxed);
+    state
+        .last_replay_gain
+        .store(rg.to_bits(), Ordering::Relaxed);
     state
         .last_peak_amplitude
         .store(peak.to_bits(), Ordering::Relaxed);
@@ -163,9 +167,9 @@ pub async fn play_tidal_track(
         player.set_normalization_gain(norm_gain)?;
         player.play_url(&uri)
     })
-        .await
-        .map_err(|e| SoneError::Audio(e.to_string()))?
-        .map_err(SoneError::Audio)?;
+    .await
+    .map_err(|e| SoneError::Audio(e.to_string()))?
+    .map_err(SoneError::Audio)?;
 
     // Save last played track
     if let Some(mut settings) = state.load_settings() {
@@ -194,7 +198,10 @@ pub async fn set_next_track(
 
 #[tauri::command]
 pub fn clear_next_track(state: State<'_, AppState>) -> Result<(), SoneError> {
-    state.audio_player.clear_next_track().map_err(SoneError::Audio)
+    state
+        .audio_player
+        .clear_next_track()
+        .map_err(SoneError::Audio)
 }
 
 /// Pure resolver: returns `StreamInfo` WITHOUT arming the gapless slot or
@@ -233,8 +240,7 @@ pub async fn resume_track(state: State<'_, AppState>) -> Result<(), SoneError> {
 /// `stop_track` command and `logout`.
 pub(crate) async fn stop_playback(state: &AppState) -> Result<(), SoneError> {
     let result = state.audio_player.stop().map_err(SoneError::Audio);
-    #[cfg(target_os = "linux")]
-    state.mpris.send(crate::mpris::MprisCommand::Stop);
+    state.media_controls.send(crate::platform::MediaCommand::Stop);
     state.discord.send(crate::discord::DiscordCommand::Stop);
     state.scrobble_manager.on_track_stopped().await;
     result
@@ -253,8 +259,7 @@ pub fn set_volume(state: State<'_, AppState>, level: f32) -> Result<(), SoneErro
         .set_volume(level)
         .map_err(SoneError::Audio)?;
 
-    #[cfg(target_os = "linux")]
-    state.mpris.send(crate::mpris::MprisCommand::SetVolume {
+    state.media_controls.send(crate::platform::MediaCommand::SetVolume {
         volume: level as f64,
     });
 
@@ -279,8 +284,7 @@ pub async fn seek_track(state: State<'_, AppState>, position_secs: f32) -> Resul
         .audio_player
         .seek(position_secs)
         .map_err(SoneError::Audio);
-    #[cfg(target_os = "linux")]
-    state.mpris.send(crate::mpris::MprisCommand::Seeked {
+    state.media_controls.send(crate::platform::MediaCommand::Seeked {
         position_secs: position_secs as f64,
     });
     state.discord.send(crate::discord::DiscordCommand::Seeked {
@@ -342,8 +346,7 @@ pub fn update_mpris_metadata(
     state: State<'_, AppState>,
     metadata: MprisMetadata,
 ) -> Result<(), SoneError> {
-    #[cfg(target_os = "linux")]
-    state.mpris.send(crate::mpris::MprisCommand::SetMetadata {
+    state.media_controls.send(crate::platform::MediaCommand::SetMetadata {
         track_id: metadata.track_id,
         title: metadata.title.clone(),
         artist: metadata.artist.clone(),
@@ -382,10 +385,8 @@ pub fn update_mpris_playback_status(
     is_playing: bool,
     position_secs: Option<f64>,
 ) -> Result<(), SoneError> {
-    #[cfg(target_os = "linux")]
-    state
-        .mpris
-        .send(crate::mpris::MprisCommand::SetPlaybackStatus { is_playing });
+    state.media_controls
+        .send(crate::platform::MediaCommand::SetPlaybackStatus { is_playing });
     state
         .discord
         .send(crate::discord::DiscordCommand::SetPlaying {
@@ -397,14 +398,9 @@ pub fn update_mpris_playback_status(
 
 #[tauri::command]
 #[allow(unused_variables)]
-pub fn update_mpris_shuffle(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<(), SoneError> {
-    #[cfg(target_os = "linux")]
-    state
-        .mpris
-        .send(crate::mpris::MprisCommand::SetShuffle { enabled });
+pub fn update_mpris_shuffle(state: State<'_, AppState>, enabled: bool) -> Result<(), SoneError> {
+    state.media_controls
+        .send(crate::platform::MediaCommand::SetShuffle { enabled });
     Ok(())
 }
 
@@ -414,23 +410,16 @@ pub fn update_mpris_fullscreen(
     state: State<'_, AppState>,
     fullscreen: bool,
 ) -> Result<(), SoneError> {
-    #[cfg(target_os = "linux")]
-    state
-        .mpris
-        .send(crate::mpris::MprisCommand::SetFullscreen { fullscreen });
+    state.media_controls
+        .send(crate::platform::MediaCommand::SetFullscreen { fullscreen });
     Ok(())
 }
 
 #[tauri::command]
 #[allow(unused_variables)]
-pub fn update_mpris_loop_status(
-    state: State<'_, AppState>,
-    mode: u8,
-) -> Result<(), SoneError> {
-    #[cfg(target_os = "linux")]
-    state
-        .mpris
-        .send(crate::mpris::MprisCommand::SetLoopStatus { mode });
+pub fn update_mpris_loop_status(state: State<'_, AppState>, mode: u8) -> Result<(), SoneError> {
+    state.media_controls
+        .send(crate::platform::MediaCommand::SetLoopStatus { mode });
     Ok(())
 }
 
@@ -449,7 +438,10 @@ mod tests {
     #[test]
     fn ceiling_max_without_secret_drops_hires() {
         // Reproduces the legacy no-secret branch exactly.
-        assert_eq!(quality_tiers("HI_RES_LOSSLESS", false), vec!["LOSSLESS", "HIGH"]);
+        assert_eq!(
+            quality_tiers("HI_RES_LOSSLESS", false),
+            vec!["LOSSLESS", "HIGH"]
+        );
     }
 
     #[test]
@@ -477,7 +469,10 @@ mod tests {
         for ceiling in ["HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "GARBAGE"] {
             for has_secret in [true, false] {
                 let tiers = quality_tiers(ceiling, has_secret);
-                assert!(tiers.contains(&"HIGH"), "ceiling={ceiling} secret={has_secret}");
+                assert!(
+                    tiers.contains(&"HIGH"),
+                    "ceiling={ceiling} secret={has_secret}"
+                );
             }
         }
     }

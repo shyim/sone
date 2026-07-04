@@ -15,6 +15,7 @@ import { useAuth } from "../hooks/useAuth";
 import { useNavigation } from "../hooks/useNavigation";
 import { usePlaybackActions } from "../hooks/usePlaybackActions";
 import {
+  audioCapabilitiesAtom,
   exclusiveModeAtom,
   bitPerfectAtom,
   exclusiveDeviceAtom,
@@ -50,6 +51,7 @@ export default function UserMenu() {
   const [reservedHint, setReservedHint] = useState(false);
   const [exclusiveMode, setExclusiveMode] = useAtom(exclusiveModeAtom);
   const bitPerfect = useAtomValue(bitPerfectAtom);
+  const audioCapabilities = useAtomValue(audioCapabilitiesAtom);
   const [exclusiveDevice, setExclusiveDevice] = useAtom(exclusiveDeviceAtom);
   const { setBitPerfect } = usePlaybackActions();
   const [audioDevices, setAudioDevices] = useState<
@@ -58,6 +60,9 @@ export default function UserMenu() {
   const [deviceDropdownOpen, setDeviceDropdownOpen] = useState(false);
   const { showToast } = useToast();
   const menuRef = useRef<HTMLDivElement>(null);
+  const exclusiveSupported = audioCapabilities?.exclusiveMode ?? false;
+  const bitPerfectSupported = audioCapabilities?.bitPerfect ?? false;
+  const deviceSelectionSupported = audioCapabilities?.deviceSelection ?? false;
 
   // Toggle shortcuts modal from ? key
   useEffect(() => {
@@ -106,20 +111,27 @@ export default function UserMenu() {
 
   // Load audio devices when exclusive mode is enabled
   useEffect(() => {
-    if (exclusiveMode) {
-      invoke<Array<{ id: string; name: string }>>("list_audio_devices")
-        .then((devices) => {
-          setAudioDevices(devices);
-          if (!exclusiveDevice && devices.length > 0) {
-            setExclusiveDevice(devices[0].id);
-            invoke("set_exclusive_device", { device: devices[0].id }).catch(
-              () => {},
-            );
-          }
-        })
-        .catch(() => {});
+    if (!exclusiveMode || !deviceSelectionSupported) {
+      return;
     }
-  }, [exclusiveMode]);
+
+    invoke<Array<{ id: string; name: string }>>("list_audio_devices")
+      .then((devices) => {
+        setAudioDevices(devices);
+        if (!exclusiveDevice && devices.length > 0) {
+          setExclusiveDevice(devices[0].id);
+          invoke("set_exclusive_device", { device: devices[0].id }).catch(
+            () => {},
+          );
+        }
+      })
+      .catch(() => {});
+  }, [
+    exclusiveDevice,
+    exclusiveMode,
+    deviceSelectionSupported,
+    setExclusiveDevice,
+  ]);
 
   // Close on click outside
   useEffect(() => {
@@ -192,94 +204,115 @@ export default function UserMenu() {
             </div>
           </button>
 
-          {/* ── Exclusive output group ── */}
+          {exclusiveSupported && (
+            <>
+              {/* ── Exclusive output group ── */}
 
-          {/* Exclusive output */}
-          <button
-            onClick={() => {
-              const next = !exclusiveMode;
-              setExclusiveMode(next);
-              if (!next && bitPerfect) {
-                // Disabling exclusive also disables bit-perfect; route through
-                // the action so volume/normalization restore to previous state.
-                setBitPerfect(false);
-              }
-              invoke("set_exclusive_mode", { enabled: next }).catch(() => {});
-              showToast(
-                next
-                  ? "Exclusive output on — takes effect next track"
-                  : "Exclusive output off — takes effect next track",
-              );
-            }}
-            className={menuItemClass}
-          >
-            <Headphones size={16} />
-            <span className="flex-1 text-left">Exclusive output</span>
-            <Toggle on={exclusiveMode} />
-          </button>
+              {/* Exclusive output */}
+              <button
+                onClick={async () => {
+                  if (!exclusiveSupported) {
+                    showToast(
+                      "Exclusive output is not supported on this platform",
+                      "error",
+                    );
+                    return;
+                  }
 
-          {/* Device selector (visible when exclusive on) */}
-          {exclusiveMode && audioDevices.length > 0 && (
-            <div className="px-4 py-1 relative">
-              <div className="ml-7">
-                <button
-                  onClick={() => setDeviceDropdownOpen((p) => !p)}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-th-inset border border-th-border-subtle text-[12px] text-th-text-secondary hover:border-th-accent/50 transition-colors"
-                >
-                  <span className="truncate">
-                    {audioDevices.find((d) => d.id === exclusiveDevice)?.name ||
-                      "Select device"}
-                  </span>
-                  <ChevronDown
-                    size={12}
-                    className={`shrink-0 transition-transform ${deviceDropdownOpen ? "rotate-180" : ""}`}
-                  />
-                </button>
-                {deviceDropdownOpen && (
-                  <div className="absolute left-4 right-4 ml-7 mt-1 bg-th-elevated border border-th-border-subtle rounded-md shadow-xl z-10 py-1 max-h-[160px] overflow-y-auto">
-                    {audioDevices.map((d) => (
+                  const next = !exclusiveMode;
+                  const previous = exclusiveMode;
+                  setExclusiveMode(next);
+                  if (!next && bitPerfect) {
+                    // Disabling exclusive also disables bit-perfect; route through
+                    // the action so volume/normalization restore to previous state.
+                    setBitPerfect(false);
+                  }
+
+                  try {
+                    await invoke("set_exclusive_mode", { enabled: next });
+                    showToast(
+                      next
+                        ? "Exclusive output on — takes effect next track"
+                        : "Exclusive output off — takes effect next track",
+                    );
+                  } catch {
+                    setExclusiveMode(previous);
+                    showToast("Exclusive output is not available", "error");
+                  }
+                }}
+                className={menuItemClass}
+              >
+                <Headphones size={16} />
+                <span className="flex-1 text-left">Exclusive output</span>
+                <Toggle on={exclusiveMode} />
+              </button>
+
+              {/* Device selector (visible when exclusive on) */}
+              {exclusiveMode &&
+                deviceSelectionSupported &&
+                audioDevices.length > 0 && (
+                  <div className="px-4 py-1 relative">
+                    <div className="ml-7">
                       <button
-                        key={d.id}
-                        onClick={() => {
-                          setExclusiveDevice(d.id);
-                          invoke("set_exclusive_device", {
-                            device: d.id,
-                          }).catch(() => {});
-                          setDeviceDropdownOpen(false);
-                        }}
-                        className={`w-full text-left px-2.5 py-1.5 text-[12px] transition-colors ${
-                          exclusiveDevice === d.id
-                            ? "text-th-accent bg-th-accent/10"
-                            : "text-th-text-secondary hover:bg-th-border-subtle"
-                        }`}
+                        onClick={() => setDeviceDropdownOpen((p) => !p)}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-th-inset border border-th-border-subtle text-[12px] text-th-text-secondary hover:border-th-accent/50 transition-colors"
                       >
-                        {d.name}
+                        <span className="truncate">
+                          {audioDevices.find((d) => d.id === exclusiveDevice)
+                            ?.name || "Select device"}
+                        </span>
+                        <ChevronDown
+                          size={12}
+                          className={`shrink-0 transition-transform ${deviceDropdownOpen ? "rotate-180" : ""}`}
+                        />
                       </button>
-                    ))}
+                      {deviceDropdownOpen && (
+                        <div className="absolute left-4 right-4 ml-7 mt-1 bg-th-elevated border border-th-border-subtle rounded-md shadow-xl z-10 py-1 max-h-[160px] overflow-y-auto">
+                          {audioDevices.map((d) => (
+                            <button
+                              key={d.id}
+                              onClick={() => {
+                                setExclusiveDevice(d.id);
+                                invoke("set_exclusive_device", {
+                                  device: d.id,
+                                }).catch(() => {});
+                                setDeviceDropdownOpen(false);
+                              }}
+                              className={`w-full text-left px-2.5 py-1.5 text-[12px] transition-colors ${
+                                exclusiveDevice === d.id
+                                  ? "text-th-accent bg-th-accent/10"
+                                  : "text-th-text-secondary hover:bg-th-border-subtle"
+                              }`}
+                            >
+                              {d.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
-              </div>
-            </div>
-          )}
 
-          {/* Bit-perfect mode (visible when exclusive on) */}
-          {exclusiveMode && (
-            <button
-              onClick={() => {
-                const next = !bitPerfect;
-                setBitPerfect(next);
-                showToast(
-                  next
-                    ? "Bit-perfect on — takes effect next track"
-                    : "Bit-perfect off — takes effect next track",
-                );
-              }}
-              className={menuItemClass}
-            >
-              <Shield size={16} />
-              <span className="flex-1 text-left">Bit-perfect</span>
-              <Toggle on={bitPerfect} />
-            </button>
+              {/* Bit-perfect mode (visible when exclusive on) */}
+              {exclusiveMode && bitPerfectSupported && (
+                <button
+                  onClick={() => {
+                    const next = !bitPerfect;
+                    setBitPerfect(next);
+                    showToast(
+                      next
+                        ? "Bit-perfect on — takes effect next track"
+                        : "Bit-perfect off — takes effect next track",
+                    );
+                  }}
+                  className={menuItemClass}
+                >
+                  <Shield size={16} />
+                  <span className="flex-1 text-left">Bit-perfect</span>
+                  <Toggle on={bitPerfect} />
+                </button>
+              )}
+            </>
           )}
 
           {/* ── Settings ── */}

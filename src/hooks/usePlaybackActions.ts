@@ -27,6 +27,7 @@ import {
   shuffleAtom,
   repeatAtom,
   allowExplicitAtom,
+  audioCapabilitiesAtom,
   bitPerfectAtom,
   volumeNormalizationAtom,
   bitPerfectPreviousStateAtom,
@@ -441,11 +442,20 @@ export function usePlaybackActions() {
       if (enabled === currentlyEnabled) return;
 
       if (enabled) {
+        const capabilities = store.get(audioCapabilitiesAtom);
+        if (capabilities && !capabilities.bitPerfect) {
+          showToast(
+            "Bit-perfect output is not supported on this platform",
+            "error",
+          );
+          return;
+        }
         // Save current state so we can restore on disable.
         const prevVolume = store.get(volumeAtom);
+        const prevNormalization = store.get(volumeNormalizationAtom);
         store.set(bitPerfectPreviousStateAtom, {
           volume: prevVolume,
-          volumeNormalization: store.get(volumeNormalizationAtom),
+          volumeNormalization: prevNormalization,
         });
         // Ramp BEFORE flipping bit-perfect — the setVolume short-circuit
         // would block updates otherwise.
@@ -461,6 +471,21 @@ export function usePlaybackActions() {
           await invoke("set_bit_perfect", { enabled: true });
         } catch (error) {
           console.error("Failed to set bit perfect:", error);
+          store.set(bitPerfectAtom, false);
+          store.set(volumeNormalizationAtom, prevNormalization);
+          store.set(bitPerfectPreviousStateAtom, null);
+          try {
+            await invoke("set_volume_normalization", {
+              enabled: prevNormalization,
+            });
+          } catch (restoreError) {
+            console.error(
+              "Failed to restore volume normalization:",
+              restoreError,
+            );
+          }
+          await rampVolume(store.get(volumeAtom), prevVolume);
+          showToast("Bit-perfect output is not available", "error");
         }
       } else {
         // Flip the atom FIRST so the ramp's setVolume calls go through.
@@ -485,7 +510,7 @@ export function usePlaybackActions() {
         }
       }
     },
-    [store, rampVolume],
+    [store, rampVolume, showToast],
   );
 
   const seekTo = useCallback(async (positionSecs: number) => {

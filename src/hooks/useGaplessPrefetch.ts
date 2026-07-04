@@ -8,6 +8,7 @@ import {
   repeatAtom,
   shuffleAtom,
   autoplayAtom,
+  audioCapabilitiesAtom,
   exclusiveModeAtom,
   bitPerfectAtom,
   gaplessAtom,
@@ -38,6 +39,10 @@ export function useGaplessPrefetch(
 
   const refresh = useCallback(async () => {
     const gen = ++genRef.current;
+    const currentCapabilities = store.get(audioCapabilitiesAtom);
+    if (currentCapabilities) {
+      cachedSupported = currentCapabilities.gapless;
+    }
     if (cachedSupported === null) {
       cachedSupported = await invoke<boolean>("get_gapless_supported").catch(
         () => false,
@@ -120,6 +125,7 @@ export function useGaplessPrefetch(
       store.sub(exclusiveModeAtom, refreshImmediate),
       store.sub(bitPerfectAtom, refreshImmediate),
       store.sub(gaplessAtom, refreshImmediate),
+      store.sub(audioCapabilitiesAtom, refreshImmediate),
     ];
     void refresh();
     return () => {
